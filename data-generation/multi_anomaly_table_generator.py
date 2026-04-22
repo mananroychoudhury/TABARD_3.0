@@ -362,6 +362,15 @@ def sample_rows_for_prompt(df: pd.DataFrame, max_rows: int = 14) -> list[dict[st
     return rows
 
 
+def full_rows_for_prompt(df: pd.DataFrame) -> list[dict[str, Any]]:
+    rows = []
+    for idx in range(len(df)):
+        row = {col: normalize_jsonable(df.iloc[idx][col]) for col in df.columns}
+        row["_row_index"] = idx
+        rows.append(row)
+    return rows
+
+
 def split_dataframe_into_chunks(df: pd.DataFrame) -> list[tuple[int, int, pd.DataFrame]]:
     chunks: list[tuple[int, int, pd.DataFrame]] = []
     if len(df) <= MAX_ROWS_PER_CHUNK:
@@ -443,8 +452,10 @@ def build_taxonomy_prompt_block() -> str:
 def plan_anomaly_mix(df: pd.DataFrame, table_name: str, profile: dict[str, Any]) -> SuitabilityPlan:
     target_budget = compute_target_budget(profile)
     prompt_payload = {
+        "table_title": table_name,
         "table_name": table_name,
         "table_profile": profile,
+        "full_table_rows": full_rows_for_prompt(df),
         "sample_rows": sample_rows_for_prompt(df),
         "taxonomy": ANOMALY_TAXONOMY,
         "target_budget": target_budget,
@@ -463,6 +474,7 @@ def plan_anomaly_mix(df: pd.DataFrame, table_name: str, profile: dict[str, Any])
     )
     user_prompt = f"""
 You must decide which anomaly types are suitable for the table and produce a strict planning JSON.
+You are given both table title and full table rows. Use both.
 
 Important constraints:
 - The final multi-anomaly table should perturb no more than 30% of cells.
@@ -589,6 +601,7 @@ def allocate_chunk_budgets(plan: SuitabilityPlan, total_rows: int, chunk_start: 
 
 
 def build_generation_prompt(
+    original_df: pd.DataFrame,
     chunk_df: pd.DataFrame,
     table_name: str,
     full_profile: dict[str, Any],
@@ -599,8 +612,10 @@ def build_generation_prompt(
 ) -> str:
     chunk_budget_total = int(sum(chunk_budget_by_type.values()))
     payload = {
+        "table_title": table_name,
         "table_name": table_name,
         "full_table_profile": full_profile,
+        "full_table_rows": full_rows_for_prompt(original_df),
         "selected_types": plan.selected_types,
         "rejected_types": plan.rejected_types,
         "type_rationales": plan.type_rationales,
@@ -635,6 +650,10 @@ def build_generation_prompt(
 Generate a high-quality multi-anomaly edit plan for this chunk of a table.
 
 Your task is not to rewrite the whole table. Your task is to produce a precise edit list.
+You are provided:
+- table_title
+- full_table_rows (entire table for global context)
+- chunk_rows (target rows for edits in this request)
 
 Strict requirements:
 - Use only anomaly types that are already selected in the plan.
@@ -655,6 +674,7 @@ Strict requirements:
 - Do not output placeholder strings like "TBD", "N/A" (unless this is itself the anomaly), "unknown", or template text.
 - Do not prepend "@@@_" in new_value; marker injection is handled downstream.
 - Use global row_index values only (not chunk-local row indexes).
+- Use full_table_rows for global reasoning and chunk_rows for where to place edits now.
 - Prefer keeping new_value in the same data type family as the original cell unless the anomaly specifically requires a type inconsistency.
 - Do not use whitespace-only or punctuation-only changes as anomalies.
 - Do not make typo-only edits unless they create a real consistency/normalization issue.
@@ -809,6 +829,7 @@ def generate_chunk_edits(
         "Do not invent unsupported table semantics."
     )
     user_prompt = build_generation_prompt(
+        original_df,
         chunk_df,
         table_name,
         full_profile,
